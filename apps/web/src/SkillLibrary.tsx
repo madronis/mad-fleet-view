@@ -203,7 +203,7 @@ export function SkillLibrary({ task, token, features }: { task: Task; token: str
       onEnter={keepPreview} onLeave={hidePreview} onDismiss={() => setPreview(undefined)} /> : null}
     {deleting ? <LibraryDeleteDialog kind="skill" title={deleting.title} busy={busy} ready={Boolean(deletion) && !checkingDeletion} error={error}
       onCancel={cancelDeletion} onDelete={() => void remove()}>
-      <p>{task.backendId === "codex" ? "Codex CLI" : "Claude Code"} · {deleting.scope === "personal" ? "Personal" : "Project"} · {deleting.name}</p>
+      <p>{task.backendId === "codex" ? "Codex CLI" : task.backendId === "opencode" ? "OpenCode" : "Claude Code"} · {deleting.scope === "personal" ? "Personal" : "Project"} · {deleting.name}</p>
       <strong>Location</strong><code>{deletion?.directory ?? deleting.path.replace(/[\\/]SKILL\.md$/, "")}</code>
       <p>Delete this entire directory, including SKILL.md and all supporting files? This cannot be undone.</p>
       {deleting.scope === "project" ? <p>Files tracked by Git will appear as deletions in the working tree.</p> : null}

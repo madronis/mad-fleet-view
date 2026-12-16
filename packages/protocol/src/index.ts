@@ -857,7 +857,7 @@ export interface ApiError {
 export interface HealthResponse {
   ok: true;
   version: string;
-  storagePath: string;
+  storagePath?: string;
 }
 
 export interface SystemDoctorCheck {

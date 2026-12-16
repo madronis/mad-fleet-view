@@ -3,11 +3,22 @@ import websocket from "@fastify/websocket";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, readFile, readdir } from "node:fs/promises";
+import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { createRequire as createModuleRequire } from "node:module";
 import { homedir, networkInterfaces } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as pty from "node-pty";
+import type { IPty } from "node-pty";
+
+type NodePtyModule = typeof import("node-pty");
+let cachedNodePty: NodePtyModule | undefined;
+
+function loadNodePty(): NodePtyModule {
+  if (cachedNodePty) return cachedNodePty;
+  const req = createModuleRequire(import.meta.url);
+  cachedNodePty = req("node-pty") as NodePtyModule;
+  return cachedNodePty;
+}
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 import { codexResumeArgs } from "./codexTerminal.js";
@@ -27,8 +38,8 @@ import type { HandoffBackendId, HandoffFields } from "@agent-workbench/protocol"
 import type { Terminal as HeadlessTerminal } from "@xterm/headless";
 import type { SerializeAddon } from "@xterm/addon-serialize";
 import { SessionGraphError, PROMPT_TITLE_LIMIT, PROMPT_CONTENT_LIMIT, PROMPT_CONTROL_PATTERN, SESSION_ICONS, TERMINAL_SCROLLBACK, TERMINAL_THEME } from "@agent-workbench/protocol";
-import { EventBus, GitClient, WorkbenchOrchestrator, createLocalToken, createWorkbenchStore, extractToken, openCodeSessionWorking } from "@agent-workbench/core";
-import { ClaudeTerminalBackend, CodexTerminalBackend, CopilotTerminalBackend, GeminiAcpBackend, GeminiBackend, GenericPtyBackend, QwenTerminalBackend, OpenCodeTerminalBackend } from "@agent-workbench/adapters";
+import { EventBus, GitClient, OPENCODE_SESSION_ID, WorkbenchOrchestrator, createLocalToken, createWorkbenchStore, extractToken, openCodeSessionWorking, sanitizedChildEnv, stripWorkbenchToken, tokenMatches } from "@agent-workbench/core";
+import { ClaudeTerminalBackend, CodexTerminalBackend, CopilotTerminalBackend, GeminiAcpBackend, GeminiBackend, GenericPtyBackend, OpenCodeTerminalBackend, QwenTerminalBackend } from "@agent-workbench/adapters";
 import type {
   ClientMessage,
   MixAction,
@@ -127,7 +138,7 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
   await handoffs.init();
 
   const app = Fastify({ logger: options.logger ?? process.env.AGENT_WORKBENCH_LOGGER === "1" });
-  await app.register(websocket);
+  await app.register(websocket, { options: { maxPayload: 256 * 1024, perMessageDeflate: false } });
   app.addHook("onClose", () => terminals.close());
   app.addHook("onClose", () => orchestrator.mix.close());
   const handoffTimer = setInterval(() => { void handoffs.observeReplies().catch(() => undefined); }, 5000);
@@ -139,24 +150,36 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
     reply.code(normalized.statusCode).send(normalized);
   });
 
+  app.addHook("onSend", async (_request, reply) => {
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("x-frame-options", "DENY");
+    reply.header("referrer-policy", "no-referrer");
+    if (!reply.getHeader("content-security-policy")) {
+      reply.header(
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+      );
+    }
+  });
+
   app.addHook("preHandler", async (request, reply) => {
-    if (request.url.startsWith("/api/health")) {
+    const pathname = request.url.split("?")[0];
+    if (pathname === "/api/health") {
       return;
     }
-    if (request.url.startsWith("/ws")) {
+    if (pathname === "/ws") {
       return;
     }
     if (!request.url.startsWith("/api/")) {
       return;
     }
-    await requireToken(request, reply, token);
+    await requireToken(request, reply, token, host);
   });
 
   app.get("/api/health", async () => ({
     ok: true,
     version: "0.1.0",
     features: { mix: 1, nativeSkills: 1, nativeSkillDeletion: 1, sessionActivity: 1, shellCommands: 1, nativeOpenCode: 1, capture: 1 },
-    storagePath: store.path,
   }));
 
   app.get("/api/storage/status", async () => store.health());
@@ -270,13 +293,13 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
 
   // Only the mobile entry point is inside the installed app's service-worker scope.
   app.get("/mobile/", async (_request, reply) => {
-    const index = await findWebAsset("mobile/index.html");
+    const index = await findWebAsset("index.html", "mobile");
     if (!index) return reply.code(404).send({ error: "Web build not found." });
     return reply.type("text/html").header("Cache-Control", "no-store").send(createReadStream(index));
   });
   for (const file of ["app.webmanifest", "sw.js", "aw-192.png", "aw-512.png"]) {
     app.get("/mobile/" + file, async (_request, reply) => {
-      const path = await findWebAsset(join("mobile", file));
+      const path = await findWebAsset(file, "mobile");
       if (!path) return reply.code(404).send({ error: "Asset not found." });
       return reply.type(contentType(path)).header("Cache-Control", "no-cache").send(createReadStream(path));
     });
@@ -288,9 +311,17 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
       return reply.type("text/html").send(await readFile(indexPath, "utf8"));
     }
 
-    const webHost = process.env.AGENT_WORKBENCH_WEB_PUBLIC_HOST ?? request.hostname.split(":")[0] ?? "127.0.0.1";
+    const rawPublicHost = process.env.AGENT_WORKBENCH_WEB_PUBLIC_HOST?.trim();
+    const publicHost = rawPublicHost
+      ? extractHostHeaderHostname(formatUrlHost(rawPublicHost))
+      : undefined;
+    const requestHostname = isAllowedHost(request.headers.host, host)
+      ? extractHostHeaderHostname(request.headers.host ?? "")
+      : undefined;
+    const webHost = publicHost ?? requestHostname ?? "127.0.0.1";
     const webPort = numberFromEnv("AGENT_WORKBENCH_WEB_PORT", 5173);
-    const devUi = `http://${webHost}:${webPort}/?token=${encodeURIComponent(token)}`;
+    const devUi = `http://${formatUrlHost(webHost)}:${webPort}/`;
+    const safeDevUi = escapeHtml(devUi);
     return reply.type("text/html").send(`<!doctype html>
 <html lang="en">
   <head>
@@ -304,7 +335,7 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
   </head>
   <body>
     <h1>Agent Workbench API is running</h1>
-    <p>In development, open the Web UI at <a href="${devUi}">${devUi}</a>.</p>
+    <p>In development, open the Web UI at <a href="${safeDevUi}">${safeDevUi}</a> using the access token printed in the server console or via <code>aw url</code>.</p>
     <p>Health endpoint: <code>/api/health</code></p>
   </body>
 </html>`);
@@ -312,7 +343,7 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
 
   app.get("/assets/*", async (request, reply) => {
     const params = request.params as { "*": string };
-    const assetPath = await findWebAsset(join("assets", params["*"]));
+    const assetPath = await findWebAsset(params["*"], "assets");
     if (!assetPath) {
       return reply.code(404).send({ error: "Asset not found." });
     }
@@ -702,10 +733,44 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
     return orchestrator.mix.remove(id);
   });
 
+  function rejectSocket(
+    socket: {
+      close(code?: number, reason?: string): void;
+      pause?: () => void;
+      terminate?: () => void;
+      once?: (event: string, listener: () => void) => void;
+    },
+    reason: string,
+  ) {
+    socket.pause?.();
+    socket.close(1008, reason);
+    const kill = setTimeout(() => socket.terminate?.(), 500);
+    kill.unref?.();
+    socket.once?.("close", () => clearTimeout(kill));
+  }
+
+  function isInjectedWithoutHost(request: { headers: { host?: string }; raw: { socket?: { remoteAddress?: string; localAddress?: string } } }): boolean {
+    return !request.headers.host && !request.raw.socket?.remoteAddress && !request.raw.socket?.localAddress;
+  }
+
   // High-frequency output stays on the selected room's authenticated connection.
   app.get("/ws/mix/:id", { websocket: true }, (socket, request) => {
+    if (!isInjectedWithoutHost(request) && !isAllowedHost(request.headers.host, host)) {
+      rejectSocket(socket, "Forbidden host");
+      return;
+    }
+    const origin = request.headers.origin;
+    if (origin && !isAllowedOrigin(origin, request.headers.host, host)) {
+      rejectSocket(socket, "Forbidden origin");
+      return;
+    }
     const provided = extractToken({ authorization: request.headers.authorization, queryToken: (request.query as { token?: string }).token });
-    if (provided !== token) return socket.close(1008, "Unauthorized");
+    if (!tokenMatches(provided, token)) {
+      rejectSocket(socket, "Unauthorized");
+      return;
+    }
+    // Mix sockets are server-push only; terminate clients that attempt inbound frame floods.
+    socket.on("message", () => rejectSocket(socket, "Unexpected client message"));
     const { id } = request.params as { id: string };
     void orchestrator.mix.open(id).then(() => {
       if (socket.readyState !== socket.OPEN) return;
@@ -715,7 +780,7 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
         socket.send(JSON.stringify(update));
       });
       socket.once("close", unsubscribe);
-    }).catch(() => socket.close(1008, "Mix unavailable"));
+    }).catch(() => rejectSocket(socket, "Mix unavailable"));
   });
 
   app.get("/api/sessions/overview", async () => orchestrator.listSessionOverviews());
@@ -821,6 +886,7 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
     }
     const file = await orchestrator.sessionFileReadInfo(params.id, query.path);
     reply.header("cache-control", "no-store");
+    reply.header("content-security-policy", "default-src 'none'; sandbox");
     return reply.type(file.mimeType).send(createReadStream(file.absolutePath));
   });
 
@@ -1084,14 +1150,25 @@ export async function createWorkbenchServer(options: ServerOptions = {}): Promis
   });
 
   app.get("/ws", { websocket: true }, (connection, request) => {
+    if (!isInjectedWithoutHost(request) && !isAllowedHost(request.headers.host, host)) {
+      rejectSocket(connection, "Forbidden host");
+      return;
+    }
+
+    const origin = request.headers.origin;
+    if (origin && !isAllowedOrigin(origin, request.headers.host, host)) {
+      rejectSocket(connection, "Forbidden origin");
+      return;
+    }
+
     const query = request.query as { token?: string; activity?: string; mobile?: string };
     const provided = extractToken({
       authorization: request.headers.authorization,
       queryToken: query.token,
     });
 
-    if (provided !== token) {
-      connection.close(1008, "Unauthorized");
+    if (!tokenMatches(provided, token)) {
+      rejectSocket(connection, "Unauthorized");
       return;
     }
 
@@ -1311,7 +1388,7 @@ interface TerminalHandle {
   reportedGeminiSessionId?: string;
   reportedQwenSessionId?: string;
   sessionLinkRefresh?: NodeJS.Timeout;
-  process: pty.IPty;
+  process: IPty;
   rows: number;
   subscribers: Set<TerminalSocket>;
   task: Task;
@@ -1405,7 +1482,7 @@ class TerminalManager {
       args = backendId === "codex"
         ? await codexResumeArgs(cwd, agentSessionId, undefined, socket => this.codexHistory.socket(socket), launch)
         : backendId === "claude" ? [...launch.args, task.agentSessionResumeMode === "resume" ? "--resume" : "--session-id", agentSessionId]
-        : [...launch.args, "-s", agentSessionId];
+        : [...launch.args, "-s", openCodeCliSessionId(task)!];
       const executable = agentExecutable(backendId);
       command = [executable, ...args].map((value, index, all) => shellQuote(all[index - 1] === "--settings" ? "<local settings>" : value)).join(" ");
     } else {
@@ -1687,7 +1764,7 @@ class TerminalManager {
     const nativeWorkspace = task.workspaceKind === "native";
     const guardedCommand = terminalWorktreeCommand(command, cwd, channel === "project-shell" ? "session worktree" : "isolated worktree", nativeWorkspace);
     // Native launches supply the entire environment, including intentional removals.
-    let env = nativeArgs ? { ...extraEnv } : { ...process.env, ...extraEnv };
+    let env = nativeArgs ? stripWorkbenchToken(extraEnv) : sanitizedChildEnv(extraEnv);
     delete env.GEMINI_CLI_IDE_WORKSPACE_PATH;
     delete env.NO_COLOR;
     const nativeAgent = nativeWorkspace && channel === "agent" && ["codex", "claude", "opencode"].includes(task.backendId);
@@ -1695,7 +1772,7 @@ class TerminalManager {
     if (nativeAgent && !task.agentSessionId) throw new Error("The agent session has no native session ID.");
     const executable = nativeAgent ? agentExecutable(task.backendId) : shell;
     const args = nativeAgent ? nativeArgs! : ["-lc", guardedCommand];
-    const processHandle = pty.spawn(executable, args, {
+    const processHandle = loadNodePty().spawn(executable, args, {
       cols,
       cwd,
       env: {
@@ -1958,7 +2035,8 @@ function normalizeTerminalCommand(command?: string, task?: Task, worktreePath?: 
   const requested = command?.trim() || process.env.AGENT_WORKBENCH_TERMINAL_COMMAND?.trim() || defaultTerminalCommand(task);
   if (task?.backendId === "opencode") {
     const executable = shellQuote(process.env.OPENCODE_CLI_COMMAND ?? "opencode");
-    return task.agentSessionId ? `${executable} -s ${shellQuote(task.agentSessionId)}` : executable;
+    const sessionId = openCodeCliSessionId(task);
+    return sessionId ? `${executable} -s ${shellQuote(sessionId)}` : executable;
   }
   if (task?.backendId === "codex") {
     const sessionId = nativeCodexCliSessionId(task);
@@ -1977,14 +2055,14 @@ function normalizeTerminalCommand(command?: string, task?: Task, worktreePath?: 
   if (task?.backendId === "qwen") {
     const sessionId = nativeQwenCliSessionId(task);
     if (sessionId) {
-      return task.agentSessionResumeMode === "resume" ? `qwen --resume ${sessionId}` : `qwen --session-id ${sessionId}`;
+      return task.agentSessionResumeMode === "resume" ? `qwen --resume ${shellQuote(sessionId)}` : `qwen --session-id ${shellQuote(sessionId)}`;
     }
     return "qwen";
   }
   if (task?.backendId === "copilot") {
     const sessionId = nativeCopilotCliSessionId(task);
     if (sessionId) {
-      return `copilot --resume=${sessionId}`;
+      return `copilot --resume=${shellQuote(sessionId)}`;
     }
     return "copilot";
   }
@@ -1992,7 +2070,7 @@ function normalizeTerminalCommand(command?: string, task?: Task, worktreePath?: 
     return requested;
   }
   const sessionId = nativeGeminiCliSessionId(task);
-  return sessionId ? `gemini --resume ${sessionId}` : "gemini";
+  return sessionId ? `gemini --resume ${shellQuote(sessionId)}` : "gemini";
 }
 
 function defaultTerminalCommand(task?: Task): string {
@@ -2036,6 +2114,16 @@ function terminalWorktreeCommand(command: string, cwd: string, label = "isolated
 function displaySessionId(task: Task): string {
   if (task.backendId === "opencode" && task.agentSessionId) return task.agentSessionId;
   return nativeGeminiCliSessionId(task) ?? nativeCodexCliSessionId(task) ?? nativeClaudeCliSessionId(task) ?? nativeQwenCliSessionId(task) ?? nativeCopilotCliSessionId(task) ?? task.id;
+}
+
+function openCodeCliSessionId(task: Task): string | undefined {
+  if (task.backendId !== "opencode" || !task.agentSessionId) {
+    return undefined;
+  }
+  if (!OPENCODE_SESSION_ID.test(task.agentSessionId)) {
+    throw Object.assign(new Error("Invalid OpenCode session ID."), { statusCode: 400, code: "INVALID_OPENCODE_SESSION_ID" });
+  }
+  return task.agentSessionId;
 }
 
 function nativeGeminiCliSessionId(task: Task): string | undefined {
@@ -2104,21 +2192,44 @@ function shellQuote(value: string): string {
 
 async function checkCommand(name: string, args: string[]): Promise<{ name: string; ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn(name, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const maxOutputBytes = 64 * 1024;
+    const child = spawn(name, args, { env: sanitizedChildEnv(), stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
+    let outputBytes = 0;
+    let settled = false;
+    let truncated = false;
+    const finish = (result: { name: string; ok: boolean; output: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({ name, ok: false, output: "timed out" });
+    }, 10_000);
+    timer.unref();
+    const append = (chunk: string) => {
+      if (truncated) return;
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (outputBytes + chunkBytes > maxOutputBytes) {
+        output = Buffer.from(`${output}${chunk}`, "utf8").subarray(0, maxOutputBytes).toString("utf8");
+        truncated = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      output += chunk;
+      outputBytes += chunkBytes;
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      output += chunk;
-    });
-    child.stderr.on("data", (chunk) => {
-      output += chunk;
-    });
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
     child.on("error", (error) => {
-      resolve({ name, ok: false, output: error.message });
+      finish({ name, ok: false, output: error.message });
     });
     child.on("close", (exitCode) => {
-      resolve({ name, ok: exitCode === 0, output: output.trim() });
+      finish({ name, ok: exitCode === 0 && !truncated, output: output.trim() });
     });
   });
 }
@@ -2191,7 +2302,12 @@ function stripTerminalControl(value: string): string {
     .replace(/\r/g, "\n");
 }
 
-async function requireToken(request: FastifyRequest, reply: FastifyReply, expected: string): Promise<void> {
+async function requireToken(request: FastifyRequest, reply: FastifyReply, expected: string, bindHost: string): Promise<void> {
+  if (!isAllowedHost(request.headers.host, bindHost)) {
+    await reply.code(403).send({ error: "Forbidden host." });
+    return;
+  }
+
   const query = request.query as { token?: string };
   const provided = extractToken({
     authorization: request.headers.authorization,
@@ -2199,13 +2315,14 @@ async function requireToken(request: FastifyRequest, reply: FastifyReply, expect
   });
 
   const origin = request.headers.origin;
-  if (origin && !isAllowedOrigin(origin, request.headers.host)) {
+  if (origin && !isAllowedOrigin(origin, request.headers.host, bindHost)) {
     await reply.code(403).send({ error: "Forbidden origin." });
     return;
   }
 
-  if (provided !== expected) {
+  if (!tokenMatches(provided, expected)) {
     await reply.code(401).send({ error: "Unauthorized." });
+    return;
   }
 }
 
@@ -2242,19 +2359,34 @@ function numberFromEnv(name: string, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-async function findWebAsset(relativePath: string): Promise<string | undefined> {
+async function findWebAsset(relativePath: string, subdir?: string): Promise<string | undefined> {
+  if (!relativePath || relativePath.includes("\0")) {
+    return undefined;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(process.cwd(), "apps/web/dist", relativePath),
-    resolve(here, "../../apps/web/dist", relativePath),
-    resolve(here, "../../../apps/web/dist", relativePath),
-    resolve(here, "../../../../apps/web/dist", relativePath),
+  const distRoots = [
+    resolve(process.cwd(), "apps/web/dist"),
+    resolve(here, "../../apps/web/dist"),
+    resolve(here, "../../../apps/web/dist"),
+    resolve(here, "../../../../apps/web/dist"),
   ];
 
-  for (const candidate of candidates) {
+  for (const distRoot of distRoots) {
+    const root = subdir ? resolve(distRoot, subdir) : distRoot;
+    const candidate = resolve(root, relativePath);
+    if (candidate !== root && !candidate.startsWith(`${root}${sep}`)) {
+      continue;
+    }
     try {
-      await access(candidate);
-      return candidate;
+      const [realRoot, realCandidate] = await Promise.all([realpath(root), realpath(candidate)]);
+      if (realCandidate !== realRoot && !realCandidate.startsWith(`${realRoot}${sep}`)) {
+        continue;
+      }
+      const info = await stat(realCandidate);
+      if (!info.isFile()) {
+        continue;
+      }
+      return realCandidate;
     } catch {
       // Try the next candidate.
     }
@@ -2338,20 +2470,109 @@ function contentType(path: string): string {
   }
 }
 
-function isAllowedOrigin(origin: string, requestHost?: string): boolean {
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function extractHostHeaderHostname(hostHeader: string): string | undefined {
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    const normalized = trimmed.toLowerCase();
+    if (parsed.username || parsed.password) {
+      return undefined;
+    }
+    if (normalized !== parsed.host && normalized !== `${parsed.hostname}:80`) {
+      return undefined;
+    }
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeHostForProtocol(hostHeader: string, protocol: "http:" | "https:"): string | undefined {
+  if (!extractHostHeaderHostname(hostHeader)) {
+    return undefined;
+  }
+  try {
+    return new URL(`${protocol}//${hostHeader.trim()}`).host.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function isTailscaleMagicDnsHost(hostname: string): boolean {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ts\.net$/.test(hostname);
+}
+
+function isAllowedHost(requestHost: string | undefined, bindHost: string): boolean {
+  if (!requestHost) {
+    return false;
+  }
+  const hostname = extractHostHeaderHostname(requestHost);
+  if (!hostname) {
+    return false;
+  }
+  if (process.env.AGENT_WORKBENCH_ALLOW_REMOTE_ORIGIN === "1") {
+    return true;
+  }
+  if (isAllInterfaces(bindHost)) {
+    return true;
+  }
+  if (isLoopbackHost(hostname) || isTailscaleMagicDnsHost(hostname)) {
+    return true;
+  }
+  const normalizedBind = formatUrlHost(bindHost).toLowerCase();
+  if (hostname === normalizedBind || hostname === bindHost.toLowerCase()) {
+    return true;
+  }
+  const publicHost = process.env.AGENT_WORKBENCH_WEB_PUBLIC_HOST?.trim().toLowerCase();
+  if (publicHost && (hostname === publicHost || hostname === formatUrlHost(publicHost))) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedOrigin(origin: string, requestHost?: string, bindHost?: string): boolean {
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return false;
     }
-    if (requestHost && parsed.host === requestHost) {
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || origin.endsWith("/") || /[?#]/.test(origin)) {
+      return false;
+    }
+    if (requestHost) {
+      const normalizedRequestHost = normalizeHostForProtocol(requestHost, parsed.protocol);
+      if (normalizedRequestHost && parsed.host.toLowerCase() === normalizedRequestHost) {
+        return true;
+      }
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (isLoopbackHost(hostname)) {
       return true;
     }
-    const hostname = parsed.hostname;
-    if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") {
+    if (bindHost && !isAllInterfaces(bindHost)) {
+      const normalizedBind = bindHost.trim().toLowerCase();
+      if (hostname === normalizedBind || hostname === formatUrlHost(normalizedBind)) {
+        return true;
+      }
+    }
+    const configuredHost = process.env.AGENT_WORKBENCH_HOST?.trim().toLowerCase();
+    if (configuredHost && !isAllInterfaces(configuredHost) && (hostname === configuredHost || hostname === formatUrlHost(configuredHost))) {
       return true;
     }
-    if (hostname === process.env.AGENT_WORKBENCH_HOST || hostname === process.env.AGENT_WORKBENCH_WEB_PUBLIC_HOST) {
+    const publicHost = process.env.AGENT_WORKBENCH_WEB_PUBLIC_HOST?.trim().toLowerCase();
+    if (publicHost && (hostname === publicHost || hostname === formatUrlHost(publicHost))) {
       return true;
     }
     return process.env.AGENT_WORKBENCH_ALLOW_REMOTE_ORIGIN === "1";

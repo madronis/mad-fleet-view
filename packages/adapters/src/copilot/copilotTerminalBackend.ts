@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import type { AgentBackend } from "@agent-workbench/core";
+import { sanitizedChildEnv, type AgentBackend } from "@agent-workbench/core";
 import type { AgentEvent, BackendStatus } from "@agent-workbench/protocol";
 
 async function commandResult(command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env: sanitizedChildEnv(), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
 

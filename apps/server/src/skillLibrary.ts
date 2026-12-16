@@ -91,8 +91,16 @@ export class NativeSkillLibrary {
       const profile = resolve(process.env.CODEX_HOME ?? join(home, ".codex"));
       add(dirname(profile), [basename(profile), "skills"], "personal", true);
     } else if (backend === "opencode") {
-      const profile = resolve(process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode"));
-      add(dirname(profile), [basename(profile), "skills"], "personal", true);
+      const configuredDirectory = process.env.OPENCODE_CONFIG_DIR?.trim();
+      const configuredHome = process.env.XDG_CONFIG_HOME?.trim();
+      if (!configuredDirectory && !configuredHome) {
+        // Keep the base at the user's home so a new home without ~/.config
+        // can be created one checked directory at a time with mode 0700.
+        add(home, [".config", "opencode", "skills"], "personal", true);
+      } else {
+        const profile = resolve(configuredDirectory || join(configuredHome!, "opencode"));
+        add(dirname(profile), [basename(profile), "skills"], "personal", true);
+      }
     } else {
       const profile = resolve(process.env.CLAUDE_CONFIG_DIR ?? join(home, ".claude"));
       add(dirname(profile), [basename(profile), "skills"], "personal", true);
@@ -119,6 +127,10 @@ export class NativeSkillLibrary {
   }
 
   private async content(path: string): Promise<string> {
+    if (constants.O_NOFOLLOW === undefined) {
+      const linkInfo = await lstat(path);
+      if (linkInfo.isSymbolicLink()) fail(400, "SKILL.md must not be a symbolic link. Manage linked skills outside Workbench.");
+    }
     const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ELOOP") fail(400, "SKILL.md must not be a symbolic link. Manage linked skills outside Workbench.");
       throw error;
@@ -142,7 +154,12 @@ export class NativeSkillLibrary {
     for (const location of locations) {
       let directory: string;
       try { directory = await this.directory(location, false); } catch (error) { if (!absent(error)) skipped++; continue; }
-      const entries = await readdir(directory, { withFileTypes: true });
+      let entries = await readdir(directory, { withFileTypes: true });
+      const maxSkillEntries = 2000;
+      if (entries.length > maxSkillEntries) {
+        skipped += entries.length - maxSkillEntries;
+        entries = entries.slice(0, maxSkillEntries);
+      }
       for (let index = 0; index < entries.length; index += 16) {
         const batch = await Promise.all(entries.slice(index, index + 16).filter((entry) => !entry.name.startsWith(".")).map(async (entry) => {
           if (!entry.isDirectory() || entry.isSymbolicLink()) { skipped++; return; }

@@ -16,9 +16,12 @@ interface Running {
   done?: Promise<void>;
 }
 
+const MAX_GLOBAL_ACTIVE_SPEAKERS = 4;
+
 export class MixRooms {
   private readonly store: MixStore;
   private readonly active = new Map<string, Running>();
+  private readonly waitingRooms = new Set<string>();
   private readonly stopping = new Map<string, Promise<void>>();
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly removing = new Set<string>();
@@ -39,7 +42,9 @@ export class MixRooms {
     const room = this.store.room(id);
     check(room, "Mix not found.");
     // Never automatically replay an interrupted native prompt after a gateway restart.
-    if (room.pending.length && !this.active.has(id) && !room.paused) room.paused = "Interrupted. Continue to retry or stop to clear the queue.";
+    if (room.pending.length && !this.active.has(id) && !this.waitingRooms.has(id) && !room.paused) {
+      room.paused = "Interrupted. Continue to retry or stop to clear the queue.";
+    }
     return room;
   }
 
@@ -96,7 +101,13 @@ export class MixRooms {
   }
 
   private notify(id: string, event: MixUpdate) {
-    for (const listener of this.listeners.get(id) ?? []) listener(event);
+    for (const listener of this.listeners.get(id) ?? []) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate failing subscribers so room state transitions and queue draining complete.
+      }
+    }
   }
 
   action(id: string, input: MixAction): void {
@@ -167,6 +178,7 @@ export class MixRooms {
           room.jobs = room.jobs.filter(job => job.id !== input.id);
           break;
         case "pause":
+          this.waitingRooms.delete(id);
           room.paused = "Paused. The current reply can finish.";
           break;
         case "continue":
@@ -175,13 +187,19 @@ export class MixRooms {
           room.replies = 0;
           break;
         case "clear":
+          this.waitingRooms.delete(id);
           room.pending = room.pending.slice(0, this.active.has(id) ? 1 : 0);
           break;
-        case "stop":
+        case "stop": {
+          const hadWork = Boolean(room.paused || room.pending.length || this.active.has(id) || this.waitingRooms.has(id));
+          this.waitingRooms.delete(id);
           room.paused = undefined;
           room.pending = [];
-          post({ kind: "notice", author: "Mix", text: "Discussion stopped. Pending replies cleared." });
+          if (hadWork) {
+            post({ kind: "notice", author: "Mix", text: "Discussion stopped. Pending replies cleared." });
+          }
           break;
+        }
         default: check(false, "Unknown Mix action.");
       }
     });
@@ -189,20 +207,39 @@ export class MixRooms {
     this.advance(room, messages);
   }
 
-  // Each room has one speaker at a time. The next member sees all preceding replies.
+  // Each room has one speaker at a time, and global active speakers stay bounded across rooms.
   private advance(room: Room, messages: MixMessage[]) {
     const id = room.id;
     const turn = room.pending[0];
     if (!this.closed && !room.paused && turn && !this.active.has(id)) {
-      const running: Running = { controller: new AbortController(), startedAt: Date.now(), phase: "starting", partial: "" };
-      this.active.set(id, running);
-      running.done = this.speak(room, running).catch(() => {
-        if (this.active.get(id) !== running) return;
-        this.cancel(id);
-        this.notify(id, { type: "error", message: "Mix could not save this turn. Reopen the group before continuing." });
-      });
+      if (this.active.size >= MAX_GLOBAL_ACTIVE_SPEAKERS) {
+        this.waitingRooms.add(id);
+      } else {
+        this.waitingRooms.delete(id);
+        const running: Running = { controller: new AbortController(), startedAt: Date.now(), phase: "starting", partial: "" };
+        this.active.set(id, running);
+        running.done = this.speak(room, running).catch(() => {
+          if (this.active.get(id) !== running) return;
+          this.cancel(id);
+          this.notify(id, { type: "error", message: "Mix could not save this turn. Reopen the group before continuing." });
+        });
+      }
+    } else if (!turn || room.paused) {
+      this.waitingRooms.delete(id);
     }
     this.notify(id, { type: "update", state: this.state(room), messages });
+  }
+
+  private drainWaitingRooms() {
+    if (this.closed) return;
+    for (const nextId of [...this.waitingRooms]) {
+      if (this.active.size >= MAX_GLOBAL_ACTIVE_SPEAKERS) break;
+      this.waitingRooms.delete(nextId);
+      if (this.removing.has(nextId) || this.active.has(nextId)) continue;
+      const room = this.store.room(nextId);
+      if (!room || room.paused || !room.pending.length) continue;
+      this.advance(room, []);
+    }
   }
 
   private async speak(start: Room, running: Running) {
@@ -261,10 +298,15 @@ export class MixRooms {
       }
     });
     this.active.delete(id);
-    this.advance(room, messages);
+    try {
+      this.advance(room, messages);
+    } finally {
+      this.drainWaitingRooms();
+    }
   }
 
   private cancel(id: string) {
+    this.waitingRooms.delete(id);
     const running = this.active.get(id);
     if (!running) return this.stopping.get(id);
     this.active.delete(id);
@@ -276,12 +318,14 @@ export class MixRooms {
         if (this.stopping.get(id) === running.done) this.stopping.delete(id);
       });
     }
+    this.drainWaitingRooms();
     return running.done;
   }
 
   async remove(id: string) {
     this.require(id);
     this.removing.add(id);
+    this.waitingRooms.delete(id);
     try {
       await this.cancel(id);
       const deletedTaskIds = await this.catalogStore.deleteNativeSessions("brainstorm-mix", [id]);
@@ -294,6 +338,7 @@ export class MixRooms {
 
   async close() {
     this.closed = true;
+    this.waitingRooms.clear();
     for (const id of this.active.keys()) this.cancel(id);
     await Promise.all(this.stopping.values());
     this.listeners.clear();

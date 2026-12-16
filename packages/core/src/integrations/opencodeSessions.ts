@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SessionQuestion } from "@agent-workbench/protocol";
 import { cleanQuestionText } from "@agent-workbench/protocol";
+import { sanitizedChildEnv } from "../security/token.js";
 
 export const OPENCODE_SESSION_ID = /^ses_[a-zA-Z0-9]{1,128}$/;
 export interface OpenCodeSession {
@@ -21,7 +22,13 @@ export function openCodeDatabasePath(): string {
 }
 
 function validateId(id: string): void {
-  if (!OPENCODE_SESSION_ID.test(id)) throw new Error("Invalid OpenCode session ID.");
+  if (!OPENCODE_SESSION_ID.test(id)) {
+    throw Object.assign(new Error("Invalid OpenCode session ID."), { statusCode: 400, code: "INVALID_OPENCODE_SESSION_ID" });
+  }
+}
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 }
 
 function read<T>(fallback: T, action: (db: Database.Database, table: string, columns: Set<string>) => T): T {
@@ -81,7 +88,7 @@ export function findOpenCodeSession(id: string): OpenCodeSession | undefined {
 export function listOpenCodeSessionQuestions(id: string): SessionQuestion[] {
   validateId(id);
   return read<SessionQuestion[]>([], (db, table) => {
-    if (table !== "session_v2") return [];
+    if (table !== "session_v2" || !hasTable(db, "session_message")) return [];
     return (db.prepare("SELECT id, time_created, CASE WHEN json_valid(data) THEN json_extract(data, '$.text') END AS text FROM session_message WHERE session_id=? AND type='user' ORDER BY seq").all(id) as { id: string; time_created: number; text: unknown }[])
       .flatMap((row) => {
         if (typeof row.text !== "string") return [];
@@ -105,13 +112,29 @@ export function openCodeSessionWorking(id: string): boolean {
 
 export async function deleteOpenCodeSession(id: string): Promise<string[]> {
   validateId(id);
-  const ids = read<string[]>([], (db, table, columns) => columns.has("parent_id")
-    ? (db.prepare(`WITH RECURSIVE descendants(id) AS (SELECT id FROM ${table} WHERE id=? UNION SELECT child.id FROM ${table} child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants`).all(id) as { id: string }[]).map((row) => row.id)
-    : findOpenCodeSession(id) ? [id] : []);
+  const ids = read<string[]>([], (db, table, columns) => {
+    if (!columns.has("parent_id")) {
+      const row = db.prepare(`SELECT id FROM ${table} WHERE id=?`).get(id) as { id: string } | undefined;
+      return row && OPENCODE_SESSION_ID.test(row.id) ? [row.id] : [];
+    }
+    const rows = db.prepare(`WITH RECURSIVE descendants(id) AS (SELECT id FROM ${table} WHERE id=? UNION SELECT child.id FROM ${table} child JOIN descendants parent ON child.parent_id=parent.id) SELECT id FROM descendants`).all(id) as { id: string }[];
+    return rows.flatMap((row) => typeof row.id === "string" && OPENCODE_SESSION_ID.test(row.id) ? [row.id] : []);
+  });
   if (!ids.length) throw new Error("OpenCode session not found. Refresh the session list.");
-  try { await promisify(execFile)(process.env.OPENCODE_CLI_COMMAND ?? "opencode", ["session", "delete", id], { timeout: 15000, maxBuffer: 131072 }); }
-  catch { throw new Error("OpenCode could not delete this session. Check the native CLI and try again."); }
-  if (ids.some((value) => findOpenCodeSession(value))) throw new Error("OpenCode did not confirm deletion. Refresh the session list.");
+  try {
+    await promisify(execFile)(process.env.OPENCODE_CLI_COMMAND ?? "opencode", ["session", "delete", id], {
+      env: sanitizedChildEnv(),
+      timeout: 15000,
+      maxBuffer: 131072,
+    });
+  } catch {
+    throw new Error("OpenCode could not delete this session. Check the native CLI and try again.");
+  }
+  const remaining = read(false, (db, table) => {
+    const placeholders = ids.map(() => "?").join(",");
+    return Boolean(db.prepare(`SELECT 1 FROM ${table} WHERE id IN (${placeholders}) LIMIT 1`).get(...ids));
+  });
+  if (remaining) throw new Error("OpenCode did not confirm deletion. Refresh the session list.");
   catalogs.delete(openCodeDatabasePath());
   return ids;
 }

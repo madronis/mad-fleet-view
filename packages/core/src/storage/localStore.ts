@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -133,7 +133,7 @@ export class LocalStore implements WorkbenchStore {
   }
 
   async init(): Promise<void> {
-    await mkdir(dirname(this.path), { recursive: true });
+    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     try {
       const raw = await readFile(this.path, "utf8");
       parseStore(raw);
@@ -412,6 +412,29 @@ export class LocalStore implements WorkbenchStore {
   }
 
   private async read(): Promise<StoreData> {
+    const result = await this.readOnly();
+    if (result.needsRepair) {
+      return this.enqueue(async () => (await this.readAndRepair()).data);
+    }
+    return result.data;
+  }
+
+  private async readOnly(): Promise<{ data: StoreData; needsRepair: boolean }> {
+    await this.initIfNeeded();
+    const raw = await readFile(this.path, "utf8");
+    try {
+      const parsed = parseStore(raw);
+      return { data: parsed.data, needsRepair: parsed.recovered };
+    } catch (error) {
+      const backup = await this.readBackup();
+      if (backup) {
+        return { data: backup, needsRepair: true };
+      }
+      throw error;
+    }
+  }
+
+  private async readAndRepair(): Promise<{ data: StoreData }> {
     await this.initIfNeeded();
     const raw = await readFile(this.path, "utf8");
     try {
@@ -420,26 +443,44 @@ export class LocalStore implements WorkbenchStore {
         this.lastRecovery = { at: new Date().toISOString(), source: "primary_trailing_data" };
         await this.write(parsed.data, { backupExisting: false });
       }
-      return parsed.data;
+      return { data: parsed.data };
     } catch (error) {
       const backup = await this.readBackup();
       if (backup) {
         this.lastRecovery = { at: new Date().toISOString(), source: "backup" };
         await this.write(backup, { backupExisting: false });
-        return backup;
+        return { data: backup };
       }
       throw error;
     }
   }
 
-  private async write(data: StoreData, options: { backupExisting?: boolean } = {}): Promise<void> {
-    await mkdir(dirname(this.path), { recursive: true });
-    const tempPath = `${this.path}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tempPath, `${JSON.stringify(normalizeStore(data), null, 2)}\n`, "utf8");
-    if (options.backupExisting !== false) {
-      await copyFile(this.path, this.backupPath).catch(() => undefined);
+  private async atomicWritePrivate(targetPath: string, content: string): Promise<void> {
+    await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
+    const tempPath = `${targetPath}.${randomUUID()}.tmp`;
+    try {
+      const handle = await open(tempPath, "wx", 0o600);
+      try {
+        await handle.writeFile(content, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await chmod(tempPath, 0o600).catch(() => undefined);
+      await rename(tempPath, targetPath);
+    } finally {
+      await unlink(tempPath).catch(() => undefined);
     }
-    await rename(tempPath, this.path);
+  }
+
+  private async write(data: StoreData, options: { backupExisting?: boolean } = {}): Promise<void> {
+    if (options.backupExisting !== false) {
+      const existing = await readFile(this.path, "utf8").catch(() => undefined);
+      if (existing !== undefined) {
+        await this.atomicWritePrivate(this.backupPath, existing).catch(() => undefined);
+      }
+    }
+    await this.atomicWritePrivate(this.path, `${JSON.stringify(normalizeStore(data), null, 2)}\n`);
   }
 
   private async readBackup(): Promise<StoreData | undefined> {
@@ -456,7 +497,10 @@ export class LocalStore implements WorkbenchStore {
     if (backup.exists) {
       return;
     }
-    await copyFile(this.path, this.backupPath).catch(() => undefined);
+    const existing = await readFile(this.path, "utf8").catch(() => undefined);
+    if (existing !== undefined) {
+      await this.atomicWritePrivate(this.backupPath, existing).catch(() => undefined);
+    }
   }
 
   private async initIfNeeded(): Promise<void> {
@@ -467,18 +511,22 @@ export class LocalStore implements WorkbenchStore {
     }
   }
 
-  private async mutate<T>(mutator: (data: StoreData) => T | Promise<T>): Promise<T> {
-    const operation = this.writeQueue.then(async () => {
-      const data = await this.read();
-      const result = await mutator(data);
-      await this.write(data);
-      return result;
-    });
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const operation = this.writeQueue.then(task);
     this.writeQueue = operation.then(
       () => undefined,
       () => undefined,
     );
     return operation;
+  }
+
+  private async mutate<T>(mutator: (data: StoreData) => T | Promise<T>): Promise<T> {
+    return this.enqueue(async () => {
+      const { data } = await this.readAndRepair();
+      const result = await mutator(data);
+      await this.write(data);
+      return result;
+    });
   }
 }
 

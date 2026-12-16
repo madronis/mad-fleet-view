@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import type { AgentBackend } from "@agent-workbench/core";
+import { sanitizedChildEnv, type AgentBackend } from "@agent-workbench/core";
 import type {
   AgentEvent,
   ApprovalDecision,
@@ -16,7 +16,7 @@ import type {
 
 async function commandResult(command: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env: sanitizedChildEnv(), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
 
@@ -77,15 +77,14 @@ async function withTimeout<T>(operation: Promise<T>, label: string, timeoutMs: n
 
 async function geminiAcpEnvironment(): Promise<NodeJS.ProcessEnv> {
   if (process.env.AGENT_WORKBENCH_GEMINI_CHECKPOINTING === "1") {
-    return process.env;
+    return sanitizedChildEnv();
   }
 
   const settingsPath = await writeGeminiAcpSystemSettings();
 
-  return {
-    ...process.env,
+  return sanitizedChildEnv({
     GEMINI_CLI_SYSTEM_SETTINGS_PATH: settingsPath,
-  };
+  });
 }
 
 async function writeGeminiAcpSystemSettings(): Promise<string> {

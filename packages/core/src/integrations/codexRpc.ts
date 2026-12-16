@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { sanitizedChildEnv, stripWorkbenchToken } from "../security/token.js";
 
 export interface CodexThread {
   id: string;
@@ -19,8 +20,10 @@ class CodexRpc {
   private stderr = "";
 
   constructor(env?: NodeJS.ProcessEnv) {
+    const childEnv = env ? stripWorkbenchToken(env) : sanitizedChildEnv();
     this.child = spawn(process.env.CODEX_CLI_COMMAND ?? "codex", ["app-server", "--listen", "stdio://"], {
-      stdio: ["pipe", "pipe", "pipe"], env,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
     });
     const lines = createInterface({ input: this.child.stdout });
     this.child.stderr.on("data", (chunk: Buffer) => { this.stderr = (this.stderr + chunk.toString()).slice(-2000); });
@@ -152,7 +155,7 @@ export async function deleteNativeCodexThread(id: string): Promise<void> {
   try {
     // The UI already confirmed this exact UUID. Use Codex's own deletion and
     // normal shared-daemon selection; never unlink history or project files.
-    await promisify(execFile)(process.env.CODEX_CLI_COMMAND ?? "codex", ["delete", id, "--force"], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+    await promisify(execFile)(process.env.CODEX_CLI_COMMAND ?? "codex", ["delete", id, "--force"], { env: sanitizedChildEnv(), timeout: 30_000, maxBuffer: 1024 * 1024 });
   } catch (error) {
     const failure = error as Error & { stderr?: string };
     const message = failure.stderr?.trim() || failure.message;

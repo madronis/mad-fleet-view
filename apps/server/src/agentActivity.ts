@@ -65,6 +65,10 @@ export class AgentActivity {
   private update(working: boolean): void {
     if (working === this.working) return;
     this.working = working;
-    this.changed(working);
+    try {
+      this.changed(working);
+    } catch {
+      // Do not allow an activity listener error inside a timer to crash the server.
+    }
   }
 }

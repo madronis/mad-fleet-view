@@ -82,7 +82,8 @@
     "smoke:mobile": "node scripts/mobile-cli-smoke.mjs",
     "smoke:links": "node --import tsx scripts/links-smoke.mjs",
     "smoke:directories": "node --import tsx scripts/directory-search-smoke.mjs",
-    "smoke:clipboard": "node --import tsx scripts/terminal-environment-smoke.mjs"
+    "smoke:clipboard": "node --import tsx scripts/terminal-environment-smoke.mjs",
+    "smoke:security": "node --import tsx scripts/security-hardening-smoke.mjs"
   },
   "engines": {
     "node": ">=20.19.0"
